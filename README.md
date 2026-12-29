@@ -13,7 +13,8 @@ Magi is a small CLI for running a configurable LLM agent against your local proj
 
 - Python 3.12+
 - `uv`
-- at least one configured model API key
+- a reachable model endpoint (the shipped default is local `ollama`; hosted
+  models also need their API key set)
 
 ## Install
 
@@ -27,13 +28,16 @@ This project defines a console script named `magi`. You can run it through `uv`,
 
 Magi loads environment variables from `.env` and YAML config from `magi.yaml`.
 
-The default repo config already defines these model entries:
+The default repo config (`magi.yaml`) sets `default_model: ollama` and defines
+these model entries:
 
+- `ollama` (default) via the local OpenAI-compatible endpoint at
+  `http://localhost:11434/v1` (no API key required)
 - `deepseek-reasoner` via `DEEPSEEK_API_KEY`
 - `deepseek-chat` via `DEEPSEEK_API_KEY`
 - `glm-5` via `OPENROUTER_API_KEY`
 
-Example `.env`:
+Example `.env` (needed for the hosted models and the DeepSeek tools):
 
 ```dotenv
 DEEPSEEK_API_KEY=...
@@ -48,15 +52,17 @@ Config discovery order:
 2. `~/.config/magi/magi.yaml`
 3. bundled `magi.yaml` files found with the package
 
-Later files override earlier keys.
+Later files override earlier keys (nested mappings are merged). Pass
+`-c/--config PATH` to load a single explicit file instead of using discovery.
 
 Key config fields:
 
 - `default_model`: model alias used when `-m/--model` is omitted
 - `default_system_prompt`: default key inside `system_prompts`
-- `system_prompts`: named prompts selectable with `-p/--system-prompt`
-- `session`: default session name stored under `.sessions/`
+- `system_prompts`: named prompts selectable with `-p/--system-prompt` (when
+  absent, a legacy single-string `system_prompt` is used)
 - `tool_approval`: per-tool approval rules (see [Tool Approval](#tool-approval))
+- `sandbox`: bubblewrap sandbox settings (see [Sandbox](#sandbox))
 - `models`: map of model aliases to `base_url`, `api_key`, and upstream `model`
 
 ## Usage
@@ -91,6 +97,12 @@ Use a specific model and system prompt:
 uv run magi -m deepseek-chat -p code_review -q "Review the latest changes."
 ```
 
+Use a specific config file:
+
+```bash
+uv run magi -c ./magi.local.yaml -q "Hello"
+```
+
 Run without loading or saving session history:
 
 ```bash
@@ -112,10 +124,11 @@ just run -- -q "Hello"
 
 ## Tool Approval
 
-Every tool and skill call is confirmed by the user before it runs. The
-`tool_approval` section of `magi.yaml` lets you auto-approve individual tools so
-harmless ones (reads, searches) run without prompting while destructive ones
-(`bash`, `edit_file`) stay gated:
+Tool and skill calls are confirmed by the user before they run unless they are
+safe by construction or auto-approved. The `tool_approval` section of
+`magi.yaml` lets you auto-approve individual tools so harmless ones (reads,
+searches) run without prompting while destructive ones (`bash`, `edit_file`)
+stay gated:
 
 ```yaml
 tool_approval:
@@ -137,7 +150,7 @@ tool_approval:
   auto_approve_skills: false
 ```
 
-Precedence for a single tool, highest first:
+Precedence for a single built-in tool, highest first:
 
 1. listed under `require_approval` — always prompt
 2. listed under `approved_tools` — never prompt
@@ -146,16 +159,23 @@ Precedence for a single tool, highest first:
 4. `auto_approve: true` — never prompt, for all tools
 5. otherwise — prompt
 
-Tool names match the names shown by `/tools`: `bash`, `bash_readonly`,
-`read_file`, `edit_file`, `deepseek_search`, `deepseek_fetch`, plus any skill
-tool such as `load_skill` or `run_skill_script`.
+Tool names match the names shown by `/tools`. The `approved_tools` and
+`require_approval` lists apply to the built-in tools: `bash`, `bash_readonly`,
+`read_file`, `edit_file`, `deepseek_search`, and `deepseek_fetch`. When skills
+are loaded, the skill tools (`list_skills`, `load_skill`, `read_skill_resource`,
+and `run_skill_script`) are gated together by `auto_approve_skills`.
 
 Two things override the config:
 
 - `-y/--auto-approve` on the command line approves every tool and skill call
   for that run, ignoring `require_approval`.
 - A legacy top-level `auto_approve: true` key behaves like
-  `tool_approval.auto_approve: true`. Prefer the `tool_approval` section.
+  `tool_approval.auto_approve: true`, but only when
+  `tool_approval.auto_approve` is not set. Prefer the `tool_approval` section.
+
+When stdin or stdout is not a TTY (for example piped or redirected runs), Magi
+uses a non-interactive IO that cannot answer approval prompts. Use `-y` or
+list the tools under `approved_tools` in config for those runs.
 
 ## Read-Only Shell
 
@@ -173,14 +193,18 @@ sees the input, so what runs is what was checked.
 Accepted:
 
 - One pipeline of up to 5 stages joined with `|`.
-- Read-only programs: `cat`, `head`, `tail`, `wc`, `ls`, `tree`, `stat`,
+- Read-only programs include `cat`, `head`, `tail`, `wc`, `ls`, `tree`, `stat`,
   `file`, `du`, `df`, `nl`, `cut`, `tr`, `sort`, `uniq`, `grep`, `rg`, `find`,
-  `diff`, `jq`, checksums, `od`, `strings`, `column`, `date`, `uname`,
-  `which`, `pwd`, `echo`, and read-only `git` (`log`, `show`, `diff`,
-  `status`, `blame`, `grep`, `ls-files`, `rev-parse`, `describe`, ...).
-- Paths inside the project. Absolute paths, `..` escapes, `~` and symlinks
-  pointing out of the project are refused, so a "harmless" `cat` cannot read
-  `~/.ssh/id_rsa`.
+  `diff`, `jq`, `egrep`, `fgrep`, checksums, `od`, `hexdump`, `strings`,
+  `column`, `date`, `uname`, `which`, `pwd`, `echo`, `printf`, `tac`,
+  `basename`, `dirname`, `realpath`, `readlink`, `fold`, `expand`, `unexpand`,
+  `rev`, `paste`, `join`, `comm`, `hostname`, `id`, `whoami`, `printenv`,
+  `numfmt`, and read-only `git` (`log`, `show`, `diff`, `status`, `blame`,
+  `grep`, `ls-files`, `rev-parse`, `describe`, ...).
+- Paths inside the project. `..` escapes, `~`, and absolute or relative paths
+  (including symlinks) that resolve outside the project are refused, so a
+  "harmless" `cat` cannot read `~/.ssh/id_rsa`. Absolute paths that resolve
+  inside the project are allowed.
 
 Refused, with a message explaining the alternative: `;`, `&&`, `||`,
 redirects, `$(...)`, backticks, `$VAR`, unquoted globs, `cd`, environment
@@ -196,9 +220,10 @@ Quotes are literal and passed straight to the program, which is what makes
 
 `bash` can additionally run inside [bubblewrap](https://github.com/containers/bubblewrap):
 the project directory is writable, everything else is read-only, and `$HOME`
-points at a throwaway directory. `bash_readonly` always uses the sandbox when
-it is available, without network access, as a second line of defence behind
-the allowlist.
+points at a throwaway directory unless you bind the real home directory through
+`writable_paths`. `bash_readonly` uses the sandbox whenever it is available and
+not disabled, without network access, as a second line of defence behind the
+allowlist.
 
 ```yaml
 sandbox:
@@ -208,7 +233,7 @@ sandbox:
 ```
 
 `auto` sandboxes when `bwrap` is present and runs unsandboxed otherwise,
-`require` refuses to run `bash` at all without it, and `off` disables the
+`require` refuses to run the shell tools without it, and `off` disables the
 sandbox everywhere (the `bash_readonly` allowlist still applies).
 
 The sandbox limits blast radius; it is not a permission system. Approved
@@ -244,7 +269,10 @@ given); it defaults to `response.md` in the current directory.
 
 ## Watch Mode
 
-Watch mode scans the current project for non-hidden, non-ignored files. When a changed file contains a comment line ending with `AI!`, Magi sends that file to the agent using the `watch` system prompt.
+Watch mode uses `watchdog` filesystem events to watch the current project and
+ignores hidden files/directories and `.gitignore`d paths. When a changed file
+contains a comment line ending with `AI!`, Magi sends that file to the agent
+using the `watch` system prompt.
 
 Start watch mode:
 
@@ -260,30 +288,37 @@ Example trigger:
 
 Notes:
 
-- files under hidden directories like `.sessions/` are skipped
+- files under hidden directories like `.sessions/`, and files whose names start
+  with `.`, are skipped
 - `.gitignore` is respected
-- the watcher polls once per second
+- editor backup files ending in `~` are skipped
+- the watcher uses OS filesystem events via `watchdog`; it does not poll
 
 ## Built-In Tools
 
 The agent is wired with these built-in tools:
 
-- `bash`: run a shell command
+- `bash`: run a shell command (60 second timeout; sandboxed when available)
 - `bash_readonly`: run an allowlisted read-only command without a shell and
   without approval (see [Read-Only Shell](#read-only-shell))
-- `read_file`: read a file from the current project
-- `edit_file`: apply search/replace style edits to a file. Patch markers are parsed
-  leniently, so any run of three or more `<`, `=` or `>` characters works (labels are
-  optional and case-insensitive), which keeps smaller models like Qwen from failing
-  on an off-by-one marker width
-- `deepseek_search`: web search through the DeepSeek Search API
-- `deepseek_fetch`: fetch a web page as Markdown through the DeepSeek Fetch API
+- `read_file`: read a file from the current project (default limit 20,000
+  characters; accepts an optional `max_chars`)
+- `edit_file`: apply search/replace style edits to a file within the project.
+  Patch markers are parsed leniently, so any run of three or more `<`, `=` or
+  `>` characters works (labels are optional and case-insensitive), which keeps
+  smaller models like Qwen from failing on an off-by-one marker width
+- `deepseek_search`: web search through the DeepSeek Search API (requires
+  `DEEPSEEK_API_KEY`)
+- `deepseek_fetch`: fetch a web page as Markdown through the DeepSeek Fetch
+  API (requires `DEEPSEEK_API_KEY`)
 
-By default, tool calls require approval. Auto-approve individual tools with the
-`tool_approval` section of `magi.yaml` (see [Tool Approval](#tool-approval)), or pass
-`-y` to disable approval prompts for the current run.
+Tools require approval according to the `tool_approval` section of `magi.yaml`
+(see [Tool Approval](#tool-approval)); `bash_readonly` is safe by construction
+and does not prompt. Pass `-y` to disable approval prompts for the current run.
 
-If a `.skills/` directory exists in the project root, Magi also loads skills from there. It also checks `~/.skills`.
+If any `.skills/` directory is found, Magi loads skills from it. It checks the
+project root, `~/.skills`, and the package directory (`src/magi/.skills`).
+Skills are approval-gated unless `auto_approve_skills` or `-y` is set.
 
 ## Development
 
@@ -293,26 +328,41 @@ Run the type checker:
 uv run basedpyright
 ```
 
+Run the test suite:
+
+```bash
+just test
+# or directly:
+uv run python -m unittest discover -s tests -t . -v
+```
+
 Convenience commands:
 
 ```bash
 just run -- -q "Hello"
 just lint
+just test
 ```
 
 ## Project Layout
 
 ```text
-src/magi/__init__.py       CLI entrypoint and dependency wiring
+src/magi/__init__.py       CLI entrypoint
 src/magi/arguments.py      argument parsing
 src/magi/config.py         YAML config loading and env expansion
+src/magi/ioc.py            dependency wiring (config, agent, IO, session)
+src/magi/agent_builder.py  model/tool/skill assembly and approval policy
 src/magi/repl.py           interactive loop, slash commands, watch mode
 src/magi/session.py        session persistence
+src/magi/io.py             console/rich/document IO abstraction
 src/magi/tools.py          built-in tool implementations
-src/magi/agent_builder.py  model/tool/skill assembly
+src/magi/safe_shell.py     read-only command validation
+src/magi/sandbox.py        bubblewrap sandbox wrapping
+tests/                     unit tests
 ```
 
 ## Current Limitations
 
 - The CLI parser exposes a positional `filename` argument, but the current entrypoint does not read prompt text from that file. Use `-q` or stdin instead.
 - `--clear-session` appears in `--help`, but it is not currently handled in `main()`.
+- The `session` key in `magi.yaml` is not currently read; use `-s/--session` to choose the session name.

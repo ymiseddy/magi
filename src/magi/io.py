@@ -3,7 +3,6 @@ from abc import ABC, abstractmethod
 import sys
 from typing_extensions import override
 from rich.console import Console
-from rich.live import Live
 from rich.markdown import Markdown
 
 # Output types
@@ -199,50 +198,116 @@ class ConsoleOutputter(Writer):
 
 class RichConsoleOutputter(Writer):
 
-    def __init__(self, think=True) -> None:
-        # First call super
+    def __init__(self, think: bool = True, console: Console | None = None) -> None:
         super().__init__()
-        console = Console()
-        self._live = Live(console=console, auto_refresh=False) 
-        self._markdown_text = ""
-        self._started = False
-        self._think = think
+        self._console: Console = console if console is not None else Console()
+        self._partial_line: str = ""
+        self._block_lines: list[str] = []
+        self._fence: tuple[str, int] | None = None
+        self._has_output: bool = False
+        self._separator_pending: bool = False
+        self._think: bool = think
 
-    def __del__(self) -> None:
-        try:
-            self._live.stop()
-        except Exception:
-            pass
+    @staticmethod
+    def _fence_marker(line: str) -> tuple[str, int] | None:
+        stripped = line.lstrip(" ")
+        if len(line) - len(stripped) > 3 or not stripped:
+            return None
 
-    def _maybe_start_live(self) -> None:
-        if not self._started:
-            self._live.start()
-            self._started = True
+        character = stripped[0]
+        if character not in ("`", "~"):
+            return None
+
+        length = len(stripped) - len(stripped.lstrip(character))
+        if length < 3:
+            return None
+        return character, length
+
+    @classmethod
+    def _closes_fence(cls, line: str, fence: tuple[str, int]) -> bool:
+        character, minimum_length = fence
+        marker = cls._fence_marker(line)
+        if marker is None or marker[0] != character or marker[1] < minimum_length:
+            return False
+
+        stripped = line.lstrip(" ").rstrip(" \t")
+        return len(stripped) == marker[1]
+
+    def _flush_block(self) -> None:
+        if not self._block_lines:
+            return
+
+        if self._separator_pending:
+            self._console.print()
+
+        self._console.print(Markdown("\n".join(self._block_lines)))
+        self._block_lines.clear()
+        self._has_output = True
+        self._separator_pending = False
+
+    def _consume_line(self, line: str) -> None:
+        if self._fence is not None:
+            self._block_lines.append(line)
+            if self._closes_fence(line, self._fence):
+                self._fence = None
+            return
+
+        fence = self._fence_marker(line)
+        if fence is not None:
+            self._fence = fence
+            self._block_lines.append(line)
+            return
+
+        if not line.strip():
+            self._flush_block()
+            if self._has_output:
+                self._separator_pending = True
+            return
+
+        self._block_lines.append(line)
+
+    def _append_markdown(self, data: str) -> None:
+        self._partial_line += data
+        lines = self._partial_line.split("\n")
+        self._partial_line = lines.pop()
+        for line in lines:
+            if line.endswith("\r"):
+                line = line[:-1]
+            self._consume_line(line)
+
+    def _flush_partial_line(self) -> None:
+        if self._partial_line:
+            self._consume_line(self._partial_line)
+            self._partial_line = ""
+
+    def _reset(self) -> None:
+        self._partial_line = ""
+        self._block_lines.clear()
+        self._fence = None
+        self._has_output = False
+        self._separator_pending = False
 
     @override
     def write(self, otype: str, data: str) -> None:
         if otype == OTYPE_PROMPT:
             _ = sys.stderr.write(f"{data}")
             _ = sys.stderr.flush()
-        elif otype == OTYPE_THINKING and self._think:
-            self._maybe_start_live()
-            self._markdown_text += data
-            markdown_rendered = Markdown(self._markdown_text)
-            self._live.update(markdown_rendered, refresh=True)
+        elif otype == OTYPE_THINKING and not self._think:
+            return
         else:
-            self._markdown_text += data
-            self._maybe_start_live()
-            markdown_rendered = Markdown(self._markdown_text)
-            self._live.update(markdown_rendered, refresh=True)
+            self._append_markdown(data)
 
     @override
     def writeln(self, otype: str, data: str) -> None:
         self.write(otype, f"{data}\n")
+        if otype != OTYPE_PROMPT and not (otype == OTYPE_THINKING and not self._think):
+            self._flush_partial_line()
+            self._flush_block()
 
     @override
     def endresult(self) -> None:
         """End the result output stream."""
-        self._live.stop()
-        self._markdown_text = ""
-        self._started = False
+        self._flush_partial_line()
+        self._flush_block()
+        self._reset()
 
