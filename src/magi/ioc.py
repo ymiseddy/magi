@@ -3,6 +3,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 from pydantic_ai import Agent
+from pydantic_ai.usage import UsageLimits
 
 
 from .repl import MagiRepl
@@ -28,6 +29,8 @@ DEFAULT_SYSTEM_PROMPT = (
     " Always try to use tools when appropriate, and be sure to follow"
     " the instructions provided by the user."
 )
+
+DEFAULT_REQUEST_LIMIT = 50
 
 
 def _string_dict(value: object) -> dict[str, str] | None:
@@ -128,6 +131,28 @@ def _resolve_system_prompt(args: CommandArguments, config: dict[str, object]) ->
     return DEFAULT_SYSTEM_PROMPT
 
 
+def _resolve_usage_limits(config: dict[str, object]) -> UsageLimits | None:
+    """Build per-run Pydantic AI usage limits from config.
+
+    Omitting ``request_limit`` keeps Pydantic AI's default. Setting it to
+    ``null`` disables the request cap, and a positive integer overrides it.
+    """
+    if "request_limit" not in config:
+        return None
+
+    raw_limit = config.get("request_limit")
+    if raw_limit is None:
+        return UsageLimits(request_limit=None)
+    if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit <= 0:
+        print(
+            "Warning: request_limit must be a positive integer or null; "
+            + f"using the default of {DEFAULT_REQUEST_LIMIT}.",
+            file=sys.stderr,
+        )
+        return None
+    return UsageLimits(request_limit=raw_limit)
+
+
 
 
 TOOL_APPROVAL_KEYS = frozenset(
@@ -223,13 +248,24 @@ class Dependencies:
         self._config: dict[str, object] = config
         self._args: CommandArguments = args
 
-        self._agent: Agent | None = None
+        self._agent: Agent[None] | None = None
+        self._approval_policy: "ToolApprovalPolicy | None" = None
         self._io: ReaderWriter | None = None
         self._session_manager: SessionManager | None = None
         self._isatty: bool = isatty
 
+    @property
+    def approval_policy(self) -> "ToolApprovalPolicy":
+        if self._approval_policy is None:
+            approval_policy = _resolve_tool_approval_policy(self._config)
+            if self._args.auto_approve:
+                # -y on the command line wins over anything configured in magi.yaml.
+                approval_policy = approval_policy.approve_everything()
+            self._approval_policy = approval_policy
+        return self._approval_policy
 
-    def __build_agent(self) -> Agent:
+
+    def __build_agent(self) -> Agent[None]:
         
         default_model = self._config.get("default_model")
         model_name = self._args.model or (default_model if isinstance(default_model, str) else "deepseek-reasoner")
@@ -243,11 +279,10 @@ class Dependencies:
 
         system_prompt = _resolve_system_prompt(self._args, self._config)
         from .agent_builder import OpenAIAgentBuilder
+        from .mcp import build_mcp_toolsets
 
-        approval_policy = _resolve_tool_approval_policy(self._config)
-        if self._args.auto_approve:
-            # -y on the command line wins over anything configured in magi.yaml.
-            approval_policy = approval_policy.approve_everything()
+        approval_policy = self.approval_policy
+        mcp_toolsets = build_mcp_toolsets(self._config)
 
         configure_sandbox(_resolve_sandbox_settings(self._config))
         if sandbox_settings().mode == MODE_REQUIRE and not sandbox_available():
@@ -264,13 +299,14 @@ class Dependencies:
             .using_model(_require_str(raw_model, "model")) \
             .with_tool_approval(approval_policy) \
             .with_tools() \
-            .maybe_with_skills()
+            .maybe_with_skills() \
+            .with_mcp_toolsets(mcp_toolsets)
 
         agent = builder.build()
         return agent
 
     @property
-    def agent(self) -> Agent:
+    def agent(self) -> Agent[None]:
         if self._agent is None:
             self._agent = self.__build_agent()
 
@@ -310,5 +346,7 @@ class Dependencies:
                 if isinstance(self._config.get("default_system_prompt"), str)
                 else None
             ),
+            mcp_requires_approval=self.approval_policy.requires_approval,
+            usage_limits=_resolve_usage_limits(self._config),
         )
 

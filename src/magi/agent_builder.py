@@ -1,8 +1,8 @@
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import cast
-from pydantic_ai import Agent, FunctionToolset
+from pydantic_ai import Agent, FunctionToolset, RunContext, ToolDefinition
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.toolsets import AbstractToolset
@@ -128,6 +128,7 @@ class OpenAIAgentBuilder:
         self._api_key: str|None = None
         self._system_prompt: str|None = None
         self._skill_toolset: SkillsToolset|None = None
+        self._mcp_toolsets: list[AbstractToolset[None]] = []
 
     def with_tool_approval(self, policy: ToolApprovalPolicy) -> "OpenAIAgentBuilder":
         """
@@ -227,6 +228,13 @@ class OpenAIAgentBuilder:
         ]
         return self
 
+    def with_mcp_toolsets(
+        self, toolsets: Sequence[AbstractToolset[None]]
+    ) -> "OpenAIAgentBuilder":
+        """Add configured MCP toolsets to the agent."""
+        self._mcp_toolsets = list(toolsets)
+        return self
+
     def maybe_with_skills(self, directories: list[str|Path|SkillsDirectory]|None=None) -> "OpenAIAgentBuilder":
         """
         This method conditionally adds skills to the agent if any skill
@@ -298,7 +306,7 @@ class OpenAIAgentBuilder:
         self._system_prompt = system_prompt
         return self
 
-    def build(self) -> Agent:
+    def build(self) -> Agent[None]:
         """
         Builds and returns an Agent instance based on the provided configuration.
         """
@@ -334,9 +342,26 @@ class OpenAIAgentBuilder:
                 )
             toolsets.append(builtin_toolset)
 
+        policy = self._approval_policy
+
+        def mcp_requires_approval(
+            _ctx: RunContext[None],
+            tool_def: ToolDefinition,
+            _args: dict[str, object],
+        ) -> bool:
+            return policy.requires_approval(tool_def.name)
+
+        for mcp_toolset in self._mcp_toolsets:
+            toolsets.append(mcp_toolset.approval_required(mcp_requires_approval))
+
 
         if self._system_prompt is None:
             self._system_prompt = "You are a helpful assistant. Always try to use tools when appropriate, and be sure to follow the instructions provided by the user."
 
-        agent = Agent(model, toolsets=toolsets, system_prompt=self._system_prompt)
+        agent: Agent[None] = Agent(
+            model,
+            deps_type=type(None),
+            toolsets=toolsets,
+            system_prompt=self._system_prompt,
+        )
         return agent

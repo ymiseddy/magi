@@ -9,6 +9,12 @@
 # If no model is specified from the command line, MAGI will use the model specified here.
 default_model: deepseek
 
+# Maximum number of model requests in a single agent run. Magi stops the run
+# and preserves progress when this limit is reached. Defaults to 50 when
+# omitted. Set to null for no limit; increase it for long multi-tool or MCP
+# workflows.
+# request_limit: 200
+
 # Default key for the system_prompts map below.
 default_system_prompt: default
 
@@ -148,6 +154,31 @@ sandbox:
   # writable_paths:
   #   - ~/.cache
 
+# MCP server configuration.
+#
+# Magi supports MCP servers over stdio (local subprocess) and streamable HTTP
+# using the 2026-07-28 MCP specification. Legacy SSE transports are not
+# supported. Tools are exposed to the agent as `<tool_prefix>_<tool_name>`.
+#
+# mcp:
+#   servers:
+#     filesystem:
+#       transport: stdio
+#       command: uvx
+#       args: ["mcp-server-filesystem", "."]
+#       env:
+#         LOG_LEVEL: info
+#       cwd: .
+#       tool_prefix: fs
+#       init_timeout: 5
+#       read_timeout: 300
+#     docs:
+#       transport: streamable-http
+#       url: https://mcp.example.com/mcp
+#       headers:
+#         Authorization: "Bearer ${DOCS_MCP_TOKEN}"
+#       tool_prefix: docs
+
 # Model Configurations Currently models only support the OpenAI API Format.
 # Future versions may support additional formats.
 #
@@ -173,3 +204,13 @@ models:
     base_url: https://api.deepseek.com
     api_key: ${DEEPSEEK_API_KEY}
     model: deepseek-chat
+
+mcp:
+  servers:
+    gridcraft:
+      transport: stdio
+      command: /home/seddy/.local/bin/gridcraft-cli
+      args: ["mcp"]
+      tool_prefix: gridcraft
+      init_timeout: 10
+      read_timeout: 300

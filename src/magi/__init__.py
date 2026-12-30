@@ -1,4 +1,5 @@
 import asyncio
+import os
 import sys
 from collections.abc import Coroutine
 from pathlib import Path
@@ -20,6 +21,7 @@ def _run_async(coro: Coroutine[object, object, None], isatty: bool) -> None:
 
 
 def main() -> None:
+    os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")
     prompt = None
     isatty = sys.stdin.isatty() and sys.stdout.isatty()
     if not isatty:
