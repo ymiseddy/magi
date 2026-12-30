@@ -6,6 +6,7 @@ Magi is a small CLI for running a configurable LLM agent against your local proj
 - one-shot prompts from `-q` or stdin
 - persisted session history
 - approval-gated local tools
+- MCP servers over stdio or streamable HTTP
 - optional skill loading from `.skills/`
 - a watch mode that reacts to `AI!` comments in files
 
@@ -63,6 +64,9 @@ Key config fields:
   absent, a legacy single-string `system_prompt` is used)
 - `tool_approval`: per-tool approval rules (see [Tool Approval](#tool-approval))
 - `sandbox`: bubblewrap sandbox settings (see [Sandbox](#sandbox))
+- `mcp`: MCP server definitions (see [MCP Servers](#mcp-servers))
+- `request_limit`: maximum model requests in one agent run (defaults to 50;
+  `null` disables the cap)
 - `models`: map of model aliases to `base_url`, `api_key`, and upstream `model`
 
 ## Usage
@@ -122,6 +126,25 @@ Alternative entrypoints:
 just run -- -q "Hello"
 ```
 
+## Run Limits
+
+Pydantic AI limits each agent run to 50 model requests by default. When the
+limit is reached, Magi stops the current run, preserves the progress made so
+far, and returns to the prompt instead of exiting. Raise the limit for long
+multi-tool or MCP workflows:
+
+```yaml
+request_limit: 200
+```
+
+Set `request_limit: null` to disable the cap. The limit applies to one agent
+run, not across session turns, so a follow-up prompt such as `continue` can
+resume from the preserved history with a fresh run budget.
+
+Other Pydantic AI run failures, such as a tool exceeding its retry limit or a
+model API error, are handled the same way: Magi reports the failure, preserves
+the progress made before it, and keeps the interactive session open.
+
 ## Tool Approval
 
 Tool and skill calls are confirmed by the user before they run unless they are
@@ -150,7 +173,7 @@ tool_approval:
   auto_approve_skills: false
 ```
 
-Precedence for a single built-in tool, highest first:
+Precedence for a single tool, highest first:
 
 1. listed under `require_approval` — always prompt
 2. listed under `approved_tools` — never prompt
@@ -163,7 +186,9 @@ Tool names match the names shown by `/tools`. The `approved_tools` and
 `require_approval` lists apply to the built-in tools: `bash`, `bash_readonly`,
 `read_file`, `edit_file`, `deepseek_search`, and `deepseek_fetch`. When skills
 are loaded, the skill tools (`list_skills`, `load_skill`, `read_skill_resource`,
-and `run_skill_script`) are gated together by `auto_approve_skills`.
+and `run_skill_script`) are gated together by `auto_approve_skills`. MCP tools
+are matched by their prefixed names (`<tool_prefix>_<tool_name>`, for example
+`fs_read_file`) and require approval by default.
 
 Two things override the config:
 
@@ -176,6 +201,58 @@ Two things override the config:
 When stdin or stdout is not a TTY (for example piped or redirected runs), Magi
 uses a non-interactive IO that cannot answer approval prompts. Use `-y` or
 list the tools under `approved_tools` in config for those runs.
+
+## MCP Servers
+
+Magi supports the MCP 2026-07-28 revision over `stdio` and `streamable-http`
+transports. Legacy SSE and pre-2026 transport APIs are intentionally not
+supported. Configure servers under `mcp.servers` in `magi.yaml`:
+
+```yaml
+mcp:
+  servers:
+    filesystem:
+      # transport is optional when command/url is unambiguous.
+      transport: stdio
+      command: uvx
+      args: ["mcp-server-filesystem", "."]
+      env:
+        LOG_LEVEL: info
+      cwd: .
+      tool_prefix: fs
+      init_timeout: 5
+      read_timeout: 300
+
+    docs:
+      transport: streamable-http
+      url: https://mcp.example.com/mcp
+      headers:
+        Authorization: "Bearer ${DOCS_MCP_TOKEN}"
+      tool_prefix: docs
+```
+
+Each server exposes its tools to the agent as
+`<tool_prefix>_<server_tool_name>`. The prefix defaults to the server key; set
+`tool_prefix` explicitly if the key is not a valid prefix (for example, when it
+contains spaces). Prefixes can be used in `tool_approval.approved_tools` and
+`tool_approval.require_approval`, and `/tools` lists the discovered MCP tools
+with their current approval status.
+
+Details:
+
+- `transport` accepts `stdio` and `streamable-http`. When omitted, `command`
+  selects `stdio` and `url` selects `streamable-http`; setting both is invalid.
+- `enabled: false` skips a server entry.
+- `command`, `args`, `env`, `cwd`, `url`, and `headers` support `${VAR}` config
+  expansion. Unresolved placeholders fail validation instead of being passed to
+  the server.
+- `init_timeout` defaults to 5 seconds and `read_timeout` to 300 seconds.
+  Relative `cwd` values resolve against Magi's current working directory.
+- MCP tools follow the same approval policy as built-in tools and require
+  approval by default. Use `-y`, `auto_approve`, or list the prefixed tool names
+  under `tool_approval.approved_tools` for non-interactive runs.
+- MCP connections are opened for the duration of an interactive session, an
+  agent run, or watch mode, and stdio subprocesses are stopped on exit.
 
 ## Read-Only Shell
 
@@ -352,6 +429,7 @@ src/magi/arguments.py      argument parsing
 src/magi/config.py         YAML config loading and env expansion
 src/magi/ioc.py            dependency wiring (config, agent, IO, session)
 src/magi/agent_builder.py  model/tool/skill assembly and approval policy
+src/magi/mcp.py            MCP server config and toolset construction
 src/magi/repl.py           interactive loop, slash commands, watch mode
 src/magi/session.py        session persistence
 src/magi/io.py             console/rich/document IO abstraction

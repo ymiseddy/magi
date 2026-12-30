@@ -4,10 +4,14 @@ import os
 from pathlib import Path
 import subprocess
 import shlex
-from collections.abc import AsyncIterator, Sequence
-from typing import Callable, TypeVar, cast, override
+from collections.abc import Callable, Sequence
+from typing import TypeVar, cast, override
 
-from pydantic_ai import Agent, AgentRunResultEvent, AgentStreamEvent, DeferredToolRequests, DeferredToolResults, ModelMessage, PartStartEvent, PartDeltaEvent, TextPart, TextPartDelta, ThinkingPart, ThinkingPartDelta, ModelResponse
+from pydantic_ai import Agent, AgentRunResultEvent, DeferredToolRequests, DeferredToolResults, ModelMessage, PartStartEvent, PartDeltaEvent, TextPart, TextPartDelta, ThinkingPart, ThinkingPartDelta, ModelResponse, capture_run_messages
+from pydantic_ai.exceptions import AgentRunError, ToolRetriesExceeded, UsageLimitExceeded
+from pydantic_ai.mcp import MCPToolset
+from pydantic_ai.toolsets import ApprovalRequiredToolset, PrefixedToolset, WrapperToolset
+from pydantic_ai.usage import UsageLimits
 from watchdog.events import DirCreatedEvent, DirDeletedEvent, DirModifiedEvent, FileCreatedEvent, FileDeletedEvent, FileModifiedEvent, FileSystemEvent, FileSystemEventHandler, FileSystemMovedEvent, FileMovedEvent
 from watchdog.observers import Observer
 from watchdog.observers.api import BaseObserver
@@ -57,19 +61,26 @@ def _summarize_tool_description(description: str) -> str:
 class MagiRepl:
     def __init__(
         self,
-        agent: Agent,
+        agent: Agent[None],
         io: ReaderWriter,
         session_manager: SessionManager,
         available_models: list[str] | None = None,
         available_system_prompts: list[str] | None = None,
         default_system_prompt: str | None = None,
+        mcp_requires_approval: Callable[[str], bool] | None = None,
+        usage_limits: UsageLimits | None = None,
     ) -> None:
-        self.agent: Agent = agent
+        self.agent: Agent[None] = agent
         self.io: ReaderWriter = io
         self.session_manager: SessionManager = session_manager
         self.available_models: list[str] = available_models or []
         self.available_system_prompts: list[str] = available_system_prompts or []
         self.default_system_prompt: str | None = default_system_prompt
+        self._mcp_requires_approval: Callable[[str], bool] | None = (
+            mcp_requires_approval
+        )
+        self._usage_limits: UsageLimits | None = usage_limits
+        self._mcp_tools: list[tuple[str, str, bool]] = []
         self._command_handlers: dict[str, SlashCommandHandler] = {}
         self._command_descriptions: dict[str, str] = {}
         # The text of the most recent agent response, kept in memory so it can
@@ -233,7 +244,65 @@ class MagiRepl:
         for toolset in cast(Sequence[object], self.agent.toolsets):
             visit(toolset)
 
+        for name, description, requires_approval in self._mcp_tools:
+            collected[name] = (description, requires_approval)
+
         return sorted(
+            (name, description, requires_approval)
+            for name, (description, requires_approval) in collected.items()
+        )
+
+    async def _refresh_mcp_tools(self) -> None:
+        """Query configured MCP servers so `/tools` can include their tools."""
+        collected: dict[str, tuple[str, bool]] = {}
+
+        async def visit(
+            toolset: object, prefix: str = "", approval_forced: bool = False
+        ) -> None:
+            if isinstance(toolset, MCPToolset):
+                try:
+                    mcp_tools = await toolset.list_tools()
+                except Exception as exc:
+                    self.io.writeln(
+                        OTYPE_ERROR,
+                        f"Failed to list tools from MCP server {toolset.label}: {exc}",
+                    )
+                    return
+                for mcp_tool in mcp_tools:
+                    name = f"{prefix}{mcp_tool.name}"
+                    description = _summarize_tool_description(mcp_tool.description or "")
+                    if self._mcp_requires_approval is not None:
+                        requires_approval = self._mcp_requires_approval(name)
+                    else:
+                        requires_approval = approval_forced
+                    collected[name] = (description, requires_approval)
+                return
+
+            if isinstance(toolset, PrefixedToolset):
+                await visit(
+                    toolset.wrapped,
+                    f"{prefix}{toolset.prefix}_",
+                    approval_forced,
+                )
+                return
+
+            if isinstance(toolset, ApprovalRequiredToolset):
+                await visit(toolset.wrapped, prefix, True)
+                return
+
+            if isinstance(toolset, WrapperToolset):
+                await visit(toolset.wrapped, prefix, approval_forced)
+                return
+
+            nested = getattr(toolset, "toolsets", None)
+            if isinstance(nested, (list, tuple)):
+                for child in cast(Sequence[object], nested):
+                    await visit(child, prefix, approval_forced)
+
+        for toolset in cast(Sequence[object], self.agent.toolsets):
+            await visit(toolset)
+
+        self._mcp_tools = sorted(
             (name, description, requires_approval)
             for name, (description, requires_approval) in collected.items()
         )
@@ -282,16 +351,39 @@ class MagiRepl:
         handled, new_history = self._process_slash_command(cmd, args, session_history)
         return handled, new_history
 
+    async def _try_slash_command_async(self, prompt: str, session_history: list[ModelMessage]) -> tuple[bool, list[ModelMessage]]:
+        parts = prompt.strip().split(maxsplit=1)
+        if parts and parts[0] == "/tools":
+            await self._refresh_mcp_tools()
+        return self._try_slash_command(prompt, session_history)
+
+    def _report_agent_run_error(self, exc: AgentRunError) -> None:
+        if isinstance(exc, UsageLimitExceeded):
+            hint = (
+                "Raise `request_limit` in magi.yaml, or set it to null "
+                "to disable the limit."
+            )
+        elif isinstance(exc, ToolRetriesExceeded):
+            hint = "Check the tool error, then send another prompt to continue."
+        else:
+            hint = "Resolve the error, then send another prompt to continue."
+
+        self.io.endresult()
+        self.io.writeln(
+            OTYPE_ERROR,
+            f"\nAgent run stopped: {exc}\n"
+            f"Progress so far was preserved. {hint}",
+        )
+
 
     async def _run_prompt(self, prompt: str, session_history: list[ModelMessage] ) -> list[ModelMessage]:
         complete = False
         approval_results: DeferredToolResults | None = None
-        event_stream: AsyncIterator[AgentStreamEvent | AgentRunResultEvent[str | DeferredToolRequests]]
         while not complete:
             complete = True
 
             # Handle slash commands
-            handled, new_history = self._try_slash_command(prompt, session_history)
+            handled, new_history = await self._try_slash_command_async(prompt, session_history)
             if handled:
                 # Slash command handled; return updated history without agent interaction
                 return new_history
@@ -312,55 +404,65 @@ class MagiRepl:
                                 )
 
             if approval_results is not None:
-                event_stream = self.agent.run_stream_events(
+                event_context = self.agent.run_stream_events(
                     None,
                     message_history=session_history,
                     deferred_tool_results=approval_results,
+                    usage_limits=self._usage_limits,
                     output_type=[str, DeferredToolRequests]
                 )
             else:
-                event_stream = self.agent.run_stream_events(
+                event_context = self.agent.run_stream_events(
                     prompt, 
                     message_history=session_history,
+                    usage_limits=self._usage_limits,
                     output_type=[str, DeferredToolRequests]
                 )
             mode: str | None = None
-            async for event in event_stream:
-                match event:
-                    case PartStartEvent(part=ThinkingPart(content=content)):
-                        if mode != "thinking":
-                            self.io.write(OTYPE_THINKING, "\n\n## Thinking...\n\n")
-                            mode = "thinking"
-                        self.io.write(OTYPE_THINKING, content)
-                    case PartStartEvent(part=TextPart(content=content)):
-                        if mode != "text":
-                            self.io.write(OTYPE_RESULT, "\n\n## Text Response:\n\n")
-                            mode = "text"
-                        self.io.write(OTYPE_RESULT, content)
-                    case PartDeltaEvent(delta=ThinkingPartDelta(content_delta=content_delta)):
-                        if mode != "thinking":
-                            self.io.write(OTYPE_THINKING, "\n\n## Thinking...\n\n")
-                            mode = "thinking"
-                        if content_delta is not None:
-                            self.io.write(OTYPE_THINKING, content_delta)
-                    case PartDeltaEvent(delta=TextPartDelta(content_delta=content_delta)):
-                        if mode != "text":
-                            self.io.write(OTYPE_RESULT, "\n\n## Text Response:\n\n")
-                            mode = "text"
-                        self.io.write(OTYPE_RESULT, content_delta)
-                    case AgentRunResultEvent() as agent_run_result:
-                        result = agent_run_result.result
-                        output = result.output
-                        if isinstance(output, str):
-                            self._last_result = output
-                        self.io.endresult()
-                        if isinstance(output, DeferredToolRequests):
-                            complete = False
-                            approval_results = self._get_approvals(output)
+            with capture_run_messages() as run_messages:
+                try:
+                    async with event_context as event_stream:
+                        async for event in event_stream:
+                            match event:
+                                case PartStartEvent(part=ThinkingPart(content=content)):
+                                    if mode != "thinking":
+                                        self.io.write(OTYPE_THINKING, "\n\n## Thinking...\n\n")
+                                        mode = "thinking"
+                                    self.io.write(OTYPE_THINKING, content)
+                                case PartStartEvent(part=TextPart(content=content)):
+                                    if mode != "text":
+                                        self.io.write(OTYPE_RESULT, "\n\n## Text Response:\n\n")
+                                        mode = "text"
+                                    self.io.write(OTYPE_RESULT, content)
+                                case PartDeltaEvent(delta=ThinkingPartDelta(content_delta=content_delta)):
+                                    if mode != "thinking":
+                                        self.io.write(OTYPE_THINKING, "\n\n## Thinking...\n\n")
+                                        mode = "thinking"
+                                    if content_delta is not None:
+                                        self.io.write(OTYPE_THINKING, content_delta)
+                                case PartDeltaEvent(delta=TextPartDelta(content_delta=content_delta)):
+                                    if mode != "text":
+                                        self.io.write(OTYPE_RESULT, "\n\n## Text Response:\n\n")
+                                        mode = "text"
+                                    self.io.write(OTYPE_RESULT, content_delta)
+                                case AgentRunResultEvent() as agent_run_result:
+                                    result = agent_run_result.result
+                                    output = result.output
+                                    if isinstance(output, str):
+                                        self._last_result = output
+                                    self.io.endresult()
+                                    if isinstance(output, DeferredToolRequests):
+                                        complete = False
+                                        approval_results = self._get_approvals(output)
 
-                        session_history = list(result.all_messages())
-                    case _:
-                        pass
+                                    session_history = list(result.all_messages())
+                                case _:
+                                    pass
+                except AgentRunError as exc:
+                    if run_messages:
+                        session_history = list(run_messages)
+                    self._report_agent_run_error(exc)
+                    return session_history
 
             self.io.write(OTYPE_PROMPT, f"\n")
         return session_history
@@ -376,25 +478,26 @@ class MagiRepl:
 
     async def run_interactive(self) -> None:
         """Run an interactive session, prompting the user for input until they exit."""
-        session_history = self.session_manager.load()
+        async with self.agent:
+            session_history = self.session_manager.load()
 
-        while True:
-            self.io.write(OTYPE_PROMPT, "> ")
-            prompt = self.io.read()
-            if not prompt:
-                break
+            while True:
+                self.io.write(OTYPE_PROMPT, "> ")
+                prompt = self.io.read()
+                if not prompt:
+                    break
 
-            session_history = await self._run_prompt(prompt, session_history)
-            self.io.write(OTYPE_PROMPT, f"\n")
+                session_history = await self._run_prompt(prompt, session_history)
+                self.io.write(OTYPE_PROMPT, f"\n")
 
-
-        self.session_manager.save(session_history)
+            self.session_manager.save(session_history)
 
     async def run_non_interactive(self, prompt: str) -> None:
         """Run a single prompt without interactive input, then exit."""
-        session_history = self.session_manager.load()
-        session_history = await self._run_prompt(prompt, session_history)
-        self.session_manager.save(session_history)
+        async with self.agent:
+            session_history = self.session_manager.load()
+            session_history = await self._run_prompt(prompt, session_history)
+            self.session_manager.save(session_history)
 
     def _is_git_ignored(self, path: Path) -> bool:
         try:
@@ -541,6 +644,10 @@ class MagiRepl:
             prompt to the agent. Do not monitor files starting with a dot (e.g. .sessions/).
             Also, respect .gitignore if present, and do not monitor ignored files.
             """
+        async with self.agent:
+            await self._watch_loop()
+
+    async def _watch_loop(self) -> None:
         session_history = self.session_manager.load()
         known_mtimes: dict[Path, int] = {}
 
