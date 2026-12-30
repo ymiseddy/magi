@@ -4,6 +4,7 @@ Magi is a small CLI for running a configurable LLM agent against your local proj
 
 - interactive chat in the terminal
 - one-shot prompts from `-q` or stdin
+- local file attachments for prompts
 - persisted session history
 - approval-gated local tools
 - MCP servers over stdio or streamable HTTP
@@ -125,6 +126,33 @@ Alternative entrypoints:
 ./magi -q "Hello"
 just run -- -q "Hello"
 ```
+
+## Attachments
+
+Attach local files to the initial prompt with the repeatable `--attach` option:
+
+```bash
+uv run magi -q "Explain this code and screenshot." \
+  --attach src/magi/repl.py \
+  --attach screenshot.png
+```
+
+The option also works for interactive and stdin sessions; attachments are
+sent with the first model prompt. In an interactive session, use `/attach` to
+queue files for the next prompt instead of sending them immediately:
+
+```text
+> /attach src/magi/repl.py notes.md
+Attached 2 files for the next prompt: src/magi/repl.py, notes.md
+> Summarize these files.
+```
+
+UTF-8 text and code files are inlined as labeled text content. Images, PDFs,
+and other binary files are sent to Pydantic AI as `BinaryContent` entries. The
+selected model must support the attached modality; unsupported inputs are
+reported through the normal recoverable agent-error path. Attachments are
+included in persisted session history, so large binary files can make the
+session JSON substantially larger.
 
 ## Run Limits
 

@@ -348,5 +348,8 @@ class Dependencies:
             ),
             mcp_requires_approval=self.approval_policy.requires_approval,
             usage_limits=_resolve_usage_limits(self._config),
+            initial_attachments=[
+                Path(path).expanduser() for path in (self._args.attach or [])
+            ],
         )
 

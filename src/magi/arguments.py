@@ -14,6 +14,7 @@ class CommandArguments(argparse.Namespace):
     model: str|None=None
     system_prompt: str|None=None
     config: str|None=None
+    attach: list[str]|None=None
 
     def __init__(self, Arguments:Arguments=None):
         super().__init__()
@@ -85,6 +86,16 @@ class CommandArguments(argparse.Namespace):
                 "Path to a custom magi.yaml file. When provided, this file is used "
                 "instead of the default config files discovered in the current "
                 "directory, ~/.config/magi/, and the package directory."
+            ),
+        )
+
+        _ = parser.add_argument(
+            "--attach",
+            action="append",
+            metavar="PATH",
+            help=(
+                "Attach a local file to the initial prompt. May be repeated. "
+                "Text files are inlined; images and PDFs are sent as binary content."
             ),
         )
 

@@ -1,5 +1,6 @@
 from dataclasses import dataclass, replace
 import asyncio
+import mimetypes
 import os
 from pathlib import Path
 import subprocess
@@ -10,6 +11,7 @@ from typing import TypeVar, cast, override
 from pydantic_ai import Agent, AgentRunResultEvent, DeferredToolRequests, DeferredToolResults, ModelMessage, PartStartEvent, PartDeltaEvent, TextPart, TextPartDelta, ThinkingPart, ThinkingPartDelta, ModelResponse, capture_run_messages
 from pydantic_ai.exceptions import AgentRunError, ToolRetriesExceeded, UsageLimitExceeded
 from pydantic_ai.mcp import MCPToolset
+from pydantic_ai.messages import BinaryContent, TextContent, UserContent
 from pydantic_ai.toolsets import ApprovalRequiredToolset, PrefixedToolset, WrapperToolset
 from pydantic_ai.usage import UsageLimits
 from watchdog.events import DirCreatedEvent, DirDeletedEvent, DirModifiedEvent, FileCreatedEvent, FileDeletedEvent, FileModifiedEvent, FileSystemEvent, FileSystemEventHandler, FileSystemMovedEvent, FileMovedEvent
@@ -58,6 +60,16 @@ def _summarize_tool_description(description: str) -> str:
     return lines[0]
 
 
+def _is_binary_media_type(media_type: str | None) -> bool:
+    """Return True for media types that must be sent as binary content."""
+    if media_type is None or media_type == "image/svg+xml":
+        return False
+    return (
+        media_type.startswith(("image/", "audio/", "video/"))
+        or media_type == "application/pdf"
+    )
+
+
 class MagiRepl:
     def __init__(
         self,
@@ -69,6 +81,7 @@ class MagiRepl:
         default_system_prompt: str | None = None,
         mcp_requires_approval: Callable[[str], bool] | None = None,
         usage_limits: UsageLimits | None = None,
+        initial_attachments: Sequence[str | Path] | None = None,
     ) -> None:
         self.agent: Agent[None] = agent
         self.io: ReaderWriter = io
@@ -86,6 +99,11 @@ class MagiRepl:
         # The text of the most recent agent response, kept in memory so it can
         # be exported to a file with `/export`.
         self._last_result: str | None = None
+        self._pending_attachments: list[UserContent] = []
+        if initial_attachments:
+            self._pending_attachments.extend(
+                self._load_attachments(initial_attachments)
+            )
         self._register_decorated_commands()
 
     def _register_decorated_commands(self) -> None:
@@ -142,6 +160,86 @@ class MagiRepl:
 
         self.io.writeln(OTYPE_PROMPT, f"Wrote most recent response to {path}.")
         return True, session_history
+
+    @slashcommand("attach", "Queue local file(s) for the next prompt.")
+    def _slash_attach(self, args: list[str], session_history: list[ModelMessage]) -> tuple[bool, list[ModelMessage]]:
+        if not args:
+            self.io.writeln(OTYPE_ERROR, "Usage: /attach PATH [PATH ...]")
+            return True, session_history
+
+        attached_paths: list[str] = []
+        for raw_path in args:
+            path = Path(raw_path).expanduser()
+            attachment = self._load_attachment(path)
+            if attachment is None:
+                continue
+            self._pending_attachments.append(attachment)
+            attached_paths.append(str(path))
+
+        if attached_paths:
+            label = "file" if len(attached_paths) == 1 else "files"
+            self.io.writeln(
+                OTYPE_PROMPT,
+                f"Attached {len(attached_paths)} {label} for the next prompt: "
+                + ", ".join(attached_paths),
+            )
+        return True, session_history
+
+    def _load_attachments(
+        self, paths: Sequence[str | Path]
+    ) -> list[UserContent]:
+        attachments: list[UserContent] = []
+        for raw_path in paths:
+            attachment = self._load_attachment(Path(raw_path).expanduser())
+            if attachment is not None:
+                attachments.append(attachment)
+        return attachments
+
+    def _load_attachment(self, path: Path) -> UserContent | None:
+        try:
+            if not path.exists():
+                self.io.writeln(
+                    OTYPE_ERROR, f"Failed to attach {path}: file not found."
+                )
+                return None
+            if not path.is_file():
+                self.io.writeln(
+                    OTYPE_ERROR, f"Failed to attach {path}: not a regular file."
+                )
+                return None
+
+            media_type, _ = mimetypes.guess_type(path.name)
+            if _is_binary_media_type(media_type):
+                return BinaryContent.from_path(path)
+
+            data = path.read_bytes()
+        except (OSError, ValueError) as exc:
+            self.io.writeln(OTYPE_ERROR, f"Failed to attach {path}: {exc}")
+            return None
+
+        if b"\x00" not in data:
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError:
+                pass
+            else:
+                return TextContent(content=f"Attached file: {path}\n\n{text}")
+
+        binary_media_type = (
+            media_type
+            if media_type is not None and not media_type.startswith("text/")
+            else "application/octet-stream"
+        )
+        try:
+            return BinaryContent(data=data, media_type=binary_media_type)
+        except ValueError as exc:
+            self.io.writeln(OTYPE_ERROR, f"Failed to attach {path}: {exc}")
+            return None
+
+    def _take_pending_attachments(self) -> list[UserContent]:
+        attachments = self._pending_attachments
+        self._pending_attachments = []
+        return attachments
 
 
     @slashcommand("history", "Show current session history.")
@@ -379,6 +477,7 @@ class MagiRepl:
     async def _run_prompt(self, prompt: str, session_history: list[ModelMessage] ) -> list[ModelMessage]:
         complete = False
         approval_results: DeferredToolResults | None = None
+        initial_user_prompt: str | list[UserContent] | None = None
         while not complete:
             complete = True
 
@@ -412,8 +511,13 @@ class MagiRepl:
                     output_type=[str, DeferredToolRequests]
                 )
             else:
+                if initial_user_prompt is None:
+                    attachments = self._take_pending_attachments()
+                    initial_user_prompt = (
+                        [prompt, *attachments] if attachments else prompt
+                    )
                 event_context = self.agent.run_stream_events(
-                    prompt, 
+                    initial_user_prompt,
                     message_history=session_history,
                     usage_limits=self._usage_limits,
                     output_type=[str, DeferredToolRequests]
