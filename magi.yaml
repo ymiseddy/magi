@@ -98,7 +98,8 @@ session: main
 # The -y/--auto-approve CLI flag overrides this section entirely.
 #
 # Built-in tool names: bash, bash_readonly, read_file, edit_file,
-# deepseek_search, deepseek_fetch. Skill tools can be named here too.
+# convert_to_markdown, deepseek_search, deepseek_fetch. Skill tools can be
+# named here too.
 #
 # `bash_readonly` runs commands from a read-only allowlist (cat, ls, rg,
 # grep, find, git log/show/diff, ...) without a shell and inside a sandbox,
@@ -111,6 +112,7 @@ tool_approval:
   # list unless you really want unattended command execution and file edits.
   approved_tools:
     - read_file
+    - convert_to_markdown
     - deepseek_search
     - deepseek_fetch
 

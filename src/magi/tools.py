@@ -474,6 +474,60 @@ async def read_file(_: RunContext, relative_path: str, max_chars: int | None = N
 
 
 
+async def convert_to_markdown(
+    _: RunContext, relative_path: str, max_chars: int | None = None
+) -> str:
+    """Convert a document within the project directory to Markdown.
+
+    Uses MarkItDown to extract Markdown from PDFs, Office documents (Word,
+    PowerPoint, Excel, and Outlook messages), and other supported formats.
+
+    Args:
+        ctx: Run context provided by pydantic-ai (unused, but required).
+        relative_path: File path relative to the current working directory.
+        max_chars: Maximum number of characters to return (defaults to 20k).
+
+    Returns:
+        Converted Markdown (possibly truncated) or an error message.
+    """
+    base_dir = Path.cwd()
+    path = Path(relative_path)
+    if path.is_absolute() or any(part == ".." for part in path.parts):
+        return "Error: Path must be relative and cannot traverse outside the project."
+
+    target_path = (base_dir / path).resolve()
+    try:
+        _relative_target = target_path.relative_to(base_dir)
+    except ValueError:
+        return "Error: Target path must be within the project directory."
+
+    if not target_path.exists():
+        return "Error: File does not exist."
+    if not target_path.is_file():
+        return "Error: Path is not a file."
+
+    limit = DEFAULT_MAX_READ if max_chars is None else max_chars
+    if limit <= 0:
+        return "Error: max_chars must be positive."
+
+    def _convert() -> str:
+        from markitdown import MarkItDown
+
+        converter = MarkItDown(enable_plugins=False)
+        return converter.convert(target_path).markdown
+
+    try:
+        markdown = await asyncio.to_thread(_convert)
+    except Exception as exc:
+        return f"Error converting file to Markdown: {exc}"
+
+    if not markdown.strip():
+        return "(no content could be extracted from the document)"
+    if len(markdown) > limit:
+        return f"[truncated to {limit} chars]\n{markdown[:limit]}"
+    return markdown
+
+
 async def deepseek_search(_: RunContext, query: str, max_results: int = 10) -> str:
     """Search the web using the DeepSeek Search API.
 

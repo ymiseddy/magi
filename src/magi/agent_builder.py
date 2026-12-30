@@ -11,6 +11,7 @@ from pydantic_ai_skills import SkillsDirectory, SkillsToolset
 from .tools import (
     bash,
     bash_readonly,
+    convert_to_markdown,
     deepseek_fetch,
     deepseek_search,
     edit_file,
@@ -216,6 +217,8 @@ class OpenAIAgentBuilder:
           DeepSeek Fetch API.
         - `edit_file`: A tool for editing files.
         - `read_file`: A tool for reading files.
+        - `convert_to_markdown`: A tool for converting PDFs, Office documents,
+          and other supported files to Markdown.
         """
 
         self._tools = [
@@ -225,6 +228,7 @@ class OpenAIAgentBuilder:
             deepseek_fetch,
             edit_file,
             read_file,
+            convert_to_markdown,
         ]
         return self
 

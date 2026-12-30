@@ -9,6 +9,7 @@ authors = [
 requires-python = ">=3.12"
 dependencies = [
     "httpx>=0.27.0",
+    "markitdown[docx,outlook,pdf,pptx,xls,xlsx]>=0.1.10",
     "pydantic-ai>=2.85.0",
     "pydantic-ai-skills>=0.5.1",
     "pydotenv>=0.0.7",

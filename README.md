@@ -189,6 +189,7 @@ tool_approval:
   # Tools that never require approval.
   approved_tools:
     - read_file
+    - convert_to_markdown
     - deepseek_search
     - deepseek_fetch
 
@@ -212,11 +213,12 @@ Precedence for a single tool, highest first:
 
 Tool names match the names shown by `/tools`. The `approved_tools` and
 `require_approval` lists apply to the built-in tools: `bash`, `bash_readonly`,
-`read_file`, `edit_file`, `deepseek_search`, and `deepseek_fetch`. When skills
-are loaded, the skill tools (`list_skills`, `load_skill`, `read_skill_resource`,
-and `run_skill_script`) are gated together by `auto_approve_skills`. MCP tools
-are matched by their prefixed names (`<tool_prefix>_<tool_name>`, for example
-`fs_read_file`) and require approval by default.
+`read_file`, `edit_file`, `convert_to_markdown`, `deepseek_search`, and
+`deepseek_fetch`. When skills are loaded, the skill tools (`list_skills`,
+`load_skill`, `read_skill_resource`, and `run_skill_script`) are gated together
+by `auto_approve_skills`. MCP tools are matched by their prefixed names
+(`<tool_prefix>_<tool_name>`, for example `fs_read_file`) and require approval
+by default.
 
 Two things override the config:
 
@@ -408,6 +410,9 @@ The agent is wired with these built-in tools:
   without approval (see [Read-Only Shell](#read-only-shell))
 - `read_file`: read a file from the current project (default limit 20,000
   characters; accepts an optional `max_chars`)
+- `convert_to_markdown`: convert a PDF, Office document, Outlook message, or
+  other supported file from the current project to Markdown with MarkItDown
+  (default limit 20,000 characters; accepts an optional `max_chars`)
 - `edit_file`: apply search/replace style edits to a file within the project.
   Patch markers are parsed leniently, so any run of three or more `<`, `=` or
   `>` characters works (labels are optional and case-insensitive), which keeps
